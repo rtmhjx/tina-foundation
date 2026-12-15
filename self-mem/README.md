@@ -25,16 +25,44 @@
 
 ---
 
-## 六个工具
+## 工具
 
 | 工具 | 说明 |
 | --- | --- |
 | `self_memory_read` | 读取最新画布及跨窗口近期摘录。支持 `refreshSystem:true` 在 Persona 宿主申请下一轮更新前缀，回执区分已申请和宿主不支持。 |
 | `self_memory_patch` | 自由维护 `TINA_SELF.md`：`promote`（记入新体认或模糊印象，可自由新建标题）、`rewrite`（演化旧认知并自动留存演进记录）、`evict`（收进冷库备忘，可留简短路标）。 |
-| `mem_search` | 在全生命周期的一手原话与备忘演进卡中检索（支持按 `channel` 过滤或留空浏览最近记录），返回 `[src:...]` / `[note:...]`。 |
-| `mem_ledger` | 读取或修订本窗口的任务特化小账本 `bots/<agentId>/记忆库.md`：`read` / `replace`（`oldText` 留空或传 `"*"` 时整篇替换）/ `append`；支持 `summary` 回执与 `expectedRevision` 并发保护，每次写入都留 Git 历史。 |
+| `mem_search` | 在全生命周期的备忘与原话中检索（`scope`：`all` / `notes` / `talk` / `work` / `archive`；可按 `channel`、`agentId` 过滤，query 留空浏览最近记录），返回 `[src:...]` / `[note:...]`。 |
+| `mem_ledger` | 读取或修订本窗口的任务特化小账本 `bots/<agentId>/记忆库.md`：`read` / `set`（按标题改一节）/ `append` / `replace`（`oldText` 留空或传 `"*"` 时整篇替换）；支持 `expectedRevision` 并发保护，每次写入都留 Git 历史。 |
 | `mem_read` | 按 `src:...`（可调大 `includeNeighbors` 重温整段对话现场）、`note:...`（含 Git 历史 `revisions`）、`TINA_SELF.md`、`ref:guide`（分层与升格说明书）、`ref:seed`（种子）或 `bot:<agentId>`（某窗口小账本）读取。 |
 | `mem_note` | 将无需常驻 `system` 的长篇思考或技术细节写入共同 Git 归档库。 |
+
+另有 `mem_bookmark`、`mem_timeline`、`mem_recall_unpromoted` 三个工具，参数见 `src/tools.mjs`。
+
+### 检索分层与回执预算
+
+原话底库照单全收，但**检索索引只收值得被想起的东西**。每条原文入库时由 `src/signal.mjs` 判一个层级：
+
+| 层级 | 内容 | 检索 |
+| --- | --- | --- |
+| `said` | 真人说的话、Tina 实际发出的回复、各通道的 assistant 正文 | `scope=all`（默认）、`talk` |
+| `did` / `saw` / `sys` | 工具调用 / 工具输出 / 后台自动化事件 | `scope=all` 里最多占三分之一版面；`scope=work` 专查 |
+| `bulk` | 导入旧档、工作区文档、交接脉络与检查点 | 仅 `scope=archive`（及兼容用的 `raw`） |
+| `echo` | 记忆工具自己的检索流水与回执、已作为备忘入库的写入、system 快照 | 不入索引，`mem_read` 仍可按引用读 |
+| `void` | 无正文的流式 trace 与流程标记 | 不入索引 |
+
+- 读类工具（`mem_search` / `mem_timeline` / `mem_recall_unpromoted` / `mem_read`）都有字符硬预算；超出时按相关度或时间截尾，并给出 `nextCursor` / `nextOffset`。
+- 回执里的 `src:` 引用号是缩写（`src:<kind>:<12 位 hex>`），可直接传给 `mem_read`、`mem_note.refs`、`self_memory_patch.sourceRef`；写入归档时自动补全为完整 ID。
+- `mem_ledger` 的 `action:"set"` 按标题改一节，只需传这一节的新内容。
+
+已有索引的迁移是在线的：升级后每次索引同步顺带回填一小片（默认 150 ms），回填完成前检索走旧表并在查询时过滤 `echo`；也可以一次跑完：
+
+```powershell
+node "<package-dir>/scripts/recall_admin.mjs" --dir "<memory-dir>" status
+node "<package-dir>/scripts/recall_admin.mjs" --dir "<memory-dir>" backfill
+node "<package-dir>/scripts/recall_admin.mjs" --dir "<memory-dir>" shard-receipts
+```
+
+`shard-receipts` 用一次提交把 `.operations/` 下平铺的幂等回执挪进 256 个子目录（平铺时每次写入都要重写一个列出全部历史回执的 tree 对象）。
 
 HTTP 侧对应 `GET/POST /api/ledger` 与 `GET /api/system-block`（支持 `includeSeed` / `includeGuide` / `includeLedger` / `ledgerAgentId` 查询参数；`/api/system-block` 默认附带指南与小账本）。MCP 客户端在 `initialize` 与 `session_start` 中默认获得小账本与指南，`session_start` 可传 `includeSeed: true` 读取种子。
 

@@ -126,7 +126,7 @@ export function startMcpStdioServer(options = {}) {
         case 'tools/call': {
           try {
             const output = await toolkit.call(params.name, params.arguments || {});
-            send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(output, null, 2) }], isError: false } });
+            send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: typeof output === 'string' ? output : JSON.stringify(output, null, 2) }], isError: false } });
           } catch (toolErr) {
             send({
               jsonrpc: '2.0',

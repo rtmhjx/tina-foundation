@@ -8,10 +8,112 @@ import { checkedImportPath, createJsonlConnector } from './connectors.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const required = (value, name) => { if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} is required`); return value; };
+const DATA_URI_BASE64_RE = /^data:([^;\s]+);base64,/i;
+const LONG_BASE64_RE = /^[A-Za-z0-9+/=\r\n]{512,}$/;
+const DEFAULT_BOUNDED_MAX_BYTES = 1048576;
+
+function omittedSummary(reason, text, extra = {}) {
+  return { omitted: true, reason, sha256: hash(text), bytes: Buffer.byteLength(text, 'utf8'), ...extra };
+}
+
+function sanitizeValueForSlimOriginal(value, key = '', depth = 0) {
+  if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    if (key === 'encrypted_content') return omittedSummary('encrypted_content', value);
+    const dataUri = DATA_URI_BASE64_RE.exec(value);
+    if (dataUri) return omittedSummary('base64_data_uri', value, { mime: dataUri[1] });
+    if ((key === 'base64' || key === 'b64_json' || key === 'rawLineBase64') && value.length >= 128) {
+      return omittedSummary('binary_base64', value);
+    }
+    if (key === 'data' && value.length >= 256 && LONG_BASE64_RE.test(value.slice(0, 1024))) {
+      return omittedSummary('binary_base64', value);
+    }
+    if (value.length >= 2048 && LONG_BASE64_RE.test(value)) {
+      return omittedSummary('binary_base64', value);
+    }
+    if ((key === 'output' || key === 'arguments' || key === 'input') && value.length > 512) {
+      return `${value.slice(0, 512)}...[truncated:${value.length}]`;
+    }
+    return value;
+  }
+  if (depth >= 8) {
+    const raw = JSON.stringify(value);
+    return raw && raw.length > 512 ? omittedSummary('deep_object', raw) : value;
+  }
+  if (Array.isArray(value)) {
+    if (key === 'stream' && value.length > 0) {
+      const raw = JSON.stringify(value);
+      return omittedSummary('stream_frames', raw, { frames: value.length });
+    }
+    return value.map(item => sanitizeValueForSlimOriginal(item, '', depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k === 'rawLineBase64') continue;
+      if (k === 'stream' && v && typeof v === 'object') {
+        const raw = JSON.stringify(v);
+        out[k] = omittedSummary('stream_frames', raw);
+        continue;
+      }
+      out[k] = sanitizeValueForSlimOriginal(v, k, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function buildSlimOriginalRecord(record, context, hasExtractedDialogue) {
+  if (!record || typeof record !== 'object') return record;
+  if (context.format === 'codex' && record.type === 'response_item' && record.payload && typeof record.payload === 'object') {
+    const p = record.payload;
+    if (p.type === 'message' && hasExtractedDialogue) {
+      return {
+        type: record.type,
+        payloadType: p.type,
+        role: p.role,
+        ...(p.id ? { id: p.id } : {}),
+        ...(p.channel ? { channel: p.channel } : {}),
+        ...(record.timestamp !== undefined ? { timestamp: record.timestamp } : {}),
+      };
+    }
+    if (p.type === 'reasoning') {
+      return {
+        type: record.type,
+        payloadType: p.type,
+        ...(p.id ? { id: p.id } : {}),
+        ...(typeof p.encrypted_content === 'string'
+          ? { encrypted_content: omittedSummary('encrypted_content', p.encrypted_content) }
+          : {}),
+        ...(record.timestamp !== undefined ? { timestamp: record.timestamp } : {}),
+      };
+    }
+  }
+  if (context.format === 'dsh') {
+    const ev = record.event && typeof record.event === 'object' ? record.event : record;
+    if (hasExtractedDialogue && ['user/message', 'assistant/message'].includes(ev.type)) {
+      return {
+        type: ev.type,
+        ...(Number.isSafeInteger(ev.seq) ? { seq: ev.seq } : {}),
+        ...(ev.time !== undefined ? { time: ev.time } : {}),
+      };
+    }
+  }
+  const sanitized = sanitizeValueForSlimOriginal(record);
+  if (hasExtractedDialogue && sanitized && typeof sanitized === 'object') {
+    const clone = { ...sanitized };
+    if (typeof clone.text === 'string' && clone.text.length > 256) delete clone.text;
+    if (typeof clone.content === 'string' && clone.content.length > 256) delete clone.content;
+    if (typeof clone.reasoning === 'string' && clone.reasoning.length > 256) delete clone.reasoning;
+    return clone;
+  }
+  return sanitized;
+}
 
 /** Every native record is archived. Only actual dialogue text enters extraction. */
-export function normalizeNativeRecord(record, context) {
+export function normalizeNativeRecord(record, context = {}) {
   const event = context.format === 'dsh' && record.event ? record.event : record;
+  const slimOriginal = context.slimOriginal !== false && context.includeRawLineBase64 !== true;
   let message = null, timestamp, id, reasoningItem = null;
   if (context.format === 'codex') {
     id = record.payload?.id ? `${record.type}:${record.payload.type ?? 'record'}:${record.payload.id}` : `record:${context.line}`;
@@ -29,8 +131,15 @@ export function normalizeNativeRecord(record, context) {
     timestamp = record.timestamp ?? record.createdAt ?? candidate.timestamp ?? candidate.createdAt;
     if (['user', 'assistant'].includes(candidate.role)) message = candidate;
   }
-  const result = { id, role: message?.role ?? 'trace', text: '', authority: message ? (message.role === 'user' ? 'source_user_message' : 'assistant_report') : 'native_event_record',
-    rawLineBase64: context.originalLineBase64, originalRecord: record };
+  const rawBuf = typeof context.originalLineBase64 === 'string'
+    ? Buffer.from(context.originalLineBase64, 'base64')
+    : Buffer.from(JSON.stringify(record), 'utf8');
+  const result = {
+    id,
+    role: message?.role ?? 'trace',
+    text: '',
+    authority: message ? (message.role === 'user' ? 'source_user_message' : 'assistant_report') : 'native_event_record',
+  };
   if (timestamp !== undefined) result.createdAt = timestamp;
   if (message) {
     result.text = typeof message.text === 'string' ? message.text : typeof message.content === 'string' ? message.content
@@ -52,6 +161,16 @@ export function normalizeNativeRecord(record, context) {
       .map(part => part.text).filter(text => typeof text === 'string' && text);
     if (typeof reasoningItem.reasoning_text === 'string') observed.push(reasoningItem.reasoning_text);
     if (observed.length) { result.role = 'assistant'; result.authority = 'assistant_reasoning'; result.reasoning = observed.join('\n'); }
+  }
+  if (slimOriginal) {
+    result.rawLineSha256 = hash(rawBuf);
+    result.rawLineBytes = rawBuf.length;
+    if (typeof context.path === 'string' && context.path) result.sourcePath = context.path;
+    const hasExtractedDialogue = Boolean(result.text || result.reasoning);
+    result.originalRecord = buildSlimOriginalRecord(record, context, hasExtractedDialogue);
+  } else {
+    result.rawLineBase64 = context.originalLineBase64;
+    result.originalRecord = record;
   }
   return result;
 }
@@ -96,7 +215,7 @@ export function createHttpIntake({ endpoint, token, timeoutMs = 60_000, fetchImp
 /** Oversized native records use existing source storage, not an external blob service.
  * Chunks are acknowledged before their manifest; retry IDs do not depend on bytes.
  */
-export function createBoundedNativeIntake(sink, forceIds = new Set()) {
+export function createBoundedNativeIntake(sink, forceIds = new Set(), { maxPayloadBytes = DEFAULT_BOUNDED_MAX_BYTES, preserveLegacyChunks = false } = {}) {
   const chunkBytes = 192 * 1024;
   return { async ingestConversation(batch) {
     const receipt = { sourceIds: [], added: 0, jobIds: [] };
@@ -111,8 +230,11 @@ export function createBoundedNativeIntake(sink, forceIds = new Set()) {
         // any previously accepted record's representation on copied-file replay.
         result = { sourceIds: [], added: 0, jobIds: [] };
         for (const message of pending) {
-          const one = await createBoundedNativeIntake(sink, pending.length === 1 ? new Set([message.id]) : new Set())
-            .ingestConversation({ ...batch, messages: [message] });
+          const one = await createBoundedNativeIntake(
+            sink,
+            pending.length === 1 ? new Set([message.id]) : new Set(),
+            { maxPayloadBytes, preserveLegacyChunks },
+          ).ingestConversation({ ...batch, messages: [message] });
           result.sourceIds.push(...one.sourceIds); result.added += one.added; result.jobIds.push(...one.jobIds);
         }
       }
@@ -123,20 +245,59 @@ export function createBoundedNativeIntake(sink, forceIds = new Set()) {
       const payloadBytes = Buffer.byteLength(JSON.stringify({ text: message.text, role: message.role,
         sourceTimestamp: message.createdAt ?? message.timestamp ?? null, original: message, authority: message.authority,
         ...(message.reasoning ? { reasoning: message.reasoning } : {}) }));
-      if (payloadBytes <= 1048576 && !forceIds.has(message.id)) { pending.push(message); continue; }
+      if (payloadBytes <= maxPayloadBytes && !forceIds.has(message.id)) { pending.push(message); continue; }
       await flush();
-      if (typeof message.rawLineBase64 !== 'string') throw Object.assign(new Error('Oversized native source lacks original bytes'), { code: 'NATIVE_BYTES_MISSING' });
-      const bytes = Buffer.from(message.rawLineBase64, 'base64'), chunks = [], semanticSources = [];
-      let anyAdded = false;
-      for (let offset = 0, index = 0; offset < bytes.length; offset += chunkBytes, index++) {
-        const part = bytes.subarray(offset, offset + chunkBytes), sha256 = hash(part);
-        const result = await sink.ingestConversation({ ...batch, messages: [{
-          id: `${message.id}:native-part:${index}`, role: 'trace', text: '', authority: 'native_event_record',
-          nativePart: { format: 'tina-native-part/1', parentMessageId: message.id, index, offset, byteLength: part.length, sha256, base64: part.toString('base64') },
-        }] });
-        anyAdded ||= result.added > 0;
-        chunks.push({ sourceId: result.sourceIds[0], offset, byteLength: part.length, sha256 });
+      const rawBytesBuf = typeof message.rawLineBase64 === 'string' ? Buffer.from(message.rawLineBase64, 'base64') : null;
+      const fallbackBytes = rawBytesBuf ? null : Buffer.from(JSON.stringify(message.originalRecord ?? message), 'utf8');
+      const byteLength = Number.isSafeInteger(message.rawLineBytes) ? message.rawLineBytes : (rawBytesBuf ?? fallbackBytes).length;
+      const lineSha256 = typeof message.rawLineSha256 === 'string' && message.rawLineSha256
+        ? message.rawLineSha256
+        : hash(rawBytesBuf ?? fallbackBytes);
+      const sourcePath = typeof message.sourcePath === 'string' && message.sourcePath ? message.sourcePath : undefined;
+      const isNonDialogueTrace = !['user', 'assistant'].includes(message.role) && !message.text && !message.reasoning;
+      if (!preserveLegacyChunks && isNonDialogueTrace) {
+        const summary = {
+          id: message.id,
+          role: 'trace',
+          text: '',
+          authority: message.authority ?? 'native_event_record',
+          ...(message.createdAt !== undefined ? { createdAt: message.createdAt } : {}),
+          rawLineSha256: lineSha256,
+          rawLineBytes: byteLength,
+          ...(sourcePath ? { sourcePath } : {}),
+          oversizedTraceSummary: {
+            format: 'tina-native-trace-summary/1',
+            omitted: true,
+            byteLength,
+            sha256: lineSha256,
+            sourceSystem: batch.sourceSystem ?? null,
+            conversationId: batch.conversationId ?? null,
+            ...(sourcePath ? { sourcePath } : {}),
+          },
+        };
+        const result = await sink.ingestConversation({ ...batch, messages: [summary] });
+        receipt.sourceIds.push(result.sourceIds[0]);
+        receipt.added += result.added > 0 ? 1 : 0;
+        receipt.jobIds.push(...(result.jobIds ?? []));
+        continue;
       }
+      const chunks = [], semanticSources = [];
+      let anyAdded = false;
+      if (preserveLegacyChunks) {
+        if (!rawBytesBuf) throw Object.assign(new Error('Oversized native source lacks original bytes'), { code: 'NATIVE_BYTES_MISSING' });
+        for (let offset = 0, index = 0; offset < rawBytesBuf.length; offset += chunkBytes, index++) {
+          const part = rawBytesBuf.subarray(offset, offset + chunkBytes), sha256 = hash(part);
+          const result = await sink.ingestConversation({ ...batch, messages: [{
+            id: `${message.id}:native-part:${index}`, role: 'trace', text: '', authority: 'native_event_record',
+            nativePart: { format: 'tina-native-part/1', parentMessageId: message.id, index, offset, byteLength: part.length, sha256, base64: part.toString('base64') },
+          }] });
+          anyAdded ||= result.added > 0;
+          chunks.push({ sourceId: result.sourceIds[0], offset, byteLength: part.length, sha256 });
+        }
+      }
+      const archiveMeta = preserveLegacyChunks
+        ? { format: 'tina-native-record/1', encoding: 'utf8-jsonl', byteLength, sha256: lineSha256, chunks }
+        : { format: 'tina-native-record/slim-1', encoding: 'utf8-jsonl', byteLength, sha256: lineSha256, chunksOmitted: true, ...(sourcePath ? { sourcePath } : {}) };
       // Large actual messages still enter extraction in exact, bounded text spans.
       // Trace/compaction/tool rows never become dialogue or model tasks.
       for (const field of ['text', 'reasoning']) {
@@ -145,8 +306,8 @@ export function createBoundedNativeIntake(sink, forceIds = new Set()) {
           let end = Math.min(start + 80_000, text.length);
           if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
           const fragment = { id: `${message.id}:native-${field}:${start}`, role: message.role, text: field === 'text' ? text.slice(start, end) : '', authority: message.authority,
-            nativeSpan: { parentMessageId: message.id, field, start, end, unit: 'utf16',
-              nativeArchive: { format: 'tina-native-record/1', encoding: 'utf8-jsonl', byteLength: bytes.length, sha256: hash(bytes), chunks } } };
+            rawLineSha256: lineSha256, rawLineBytes: byteLength,
+            nativeSpan: { parentMessageId: message.id, field, start, end, unit: 'utf16', nativeArchive: archiveMeta } };
           if (message.createdAt !== undefined) fragment.createdAt = message.createdAt;
           if (field === 'reasoning') fragment.reasoning = text.slice(start, end);
           const result = await sink.ingestConversation({ ...batch, messages: [fragment] });
@@ -155,8 +316,8 @@ export function createBoundedNativeIntake(sink, forceIds = new Set()) {
         }
       }
       const manifest = { id: message.id, role: 'trace', text: '', authority: 'native_event_record',
-        nativeArchive: { format: 'tina-native-record/1', encoding: 'utf8-jsonl', nativeRole: message.role,
-          byteLength: bytes.length, sha256: hash(bytes), chunks, semanticSources } };
+        rawLineSha256: lineSha256, rawLineBytes: byteLength,
+        nativeArchive: { ...archiveMeta, nativeRole: message.role, semanticSources } };
       if (message.createdAt !== undefined) manifest.createdAt = message.createdAt;
       const result = await sink.ingestConversation({ ...batch, messages: [manifest] });
       receipt.sourceIds.push(result.sourceIds[0]); receipt.added += anyAdded || result.added > 0 ? 1 : 0;
@@ -253,7 +414,7 @@ function resolveOpencodeDbPaths(source) {
   return filesUnder(raw, source.exclude ?? []).filter(file => /(?:^|[\\/])opencode[^\\/]*\.db$/.test(file));
 }
 
-function normalizeOpencodeRow(row, partRows, { includeReasoning = false, schema = 'v1' } = {}) {
+function normalizeOpencodeRow(row, partRows, { includeReasoning = false, schema = 'v1', slimOriginal = true, includeRawLineBase64 = false, dbPath = '' } = {}) {
   let msgData = {};
   try { msgData = typeof row.data === 'string' ? JSON.parse(row.data) : (row.data ?? {}); } catch {}
   const rawRole = schema === 'v2' ? (row.type ?? msgData.role) : (msgData.role ?? row.type);
@@ -300,6 +461,7 @@ function normalizeOpencodeRow(row, partRows, { includeReasoning = false, schema 
     ...(partRows?.length ? { parts: partRows.map(p => ({ id: p.id, ordinal: p.ordinal, type: p.type, time_created: p.time_created, time_updated: p.time_updated, data: p.data })) } : {}),
   };
   const rawLineBytes = Buffer.from(JSON.stringify(rawLineObj), 'utf8');
+  const useSlim = slimOriginal !== false && includeRawLineBase64 !== true;
   return {
     id: String(row.id),
     role,
@@ -307,8 +469,24 @@ function normalizeOpencodeRow(row, partRows, { includeReasoning = false, schema 
     ...(reasoning ? { reasoning } : {}),
     authority,
     createdAt: row.time_created ?? msgData.time?.created ?? row.time_updated,
-    rawLineBase64: rawLineBytes.toString('base64'),
-    originalRecord: rawLineObj,
+    ...(useSlim
+      ? {
+          rawLineSha256: hash(rawLineBytes),
+          rawLineBytes: rawLineBytes.length,
+          ...(dbPath ? { sourcePath: dbPath } : {}),
+          originalRecord: {
+            schema: rawLineObj.schema,
+            id: row.id,
+            session_id: row.session_id,
+            ...(row.type !== undefined ? { type: row.type } : {}),
+            ...(row.seq !== undefined ? { seq: row.seq } : {}),
+            partCount: partRows?.length ?? 0,
+          },
+        }
+      : {
+          rawLineBase64: rawLineBytes.toString('base64'),
+          originalRecord: rawLineObj,
+        }),
   };
 }
 
@@ -383,6 +561,9 @@ async function pollOpencodeSqlite({ source, dbPath, nativeSink, state, cacheDir,
         const normalized = normalizeOpencodeRow(row, partRows, {
           includeReasoning: source.includeReasoning === true,
           schema,
+          slimOriginal: source.slimOriginal !== false,
+          includeRawLineBase64: source.includeRawLineBase64 === true,
+          dbPath,
         });
         const sessionId = String(row.session_id || source.conversationId || 'opencode-default');
         const msgChars = (normalized.text?.length ?? 0) + (normalized.reasoning?.length ?? 0) + 128;
@@ -486,7 +667,13 @@ export async function collectAgentSources({ sources, sink, state, cacheDir, dshC
           required(conversationId, 'native session id');
           const connector = createJsonlConnector({ base: nativeSink, cursorStore: state, id: key, path,
             sourceSystem: source.kind, conversationId, deviceId: source.originDeviceId, format: source.kind === 'generic' ? 'messages' : source.kind,
-            normalize: (record, context) => normalizeNativeRecord(record, { ...context, includeReasoning: source.includeReasoning === true }),
+            normalize: (record, context) => normalizeNativeRecord(record, {
+              ...context,
+              path: originalPath,
+              includeReasoning: source.includeReasoning === true,
+              slimOriginal: source.slimOriginal !== false,
+              includeRawLineBase64: source.includeRawLineBase64 === true,
+            }),
             maxRecords: Math.min(maxRecordsPerFile, maxRecords - report.readLines), batchSize, maxBatchChars, deadline, requireFinalNewline: true });
           const result = await connector.poll();
           report.sources.push({ ...result, partialNativeTail: partial }); report.added += result.added; report.processed += result.processed; report.readLines += result.readLines;

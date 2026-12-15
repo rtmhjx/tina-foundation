@@ -14,8 +14,27 @@ const canonical = value => JSON.stringify(value, (_key, item) => item && typeof 
   ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const fail = (code, message) => Object.assign(new Error(message), { code });
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+export const isSqliteBusyError = error => Boolean(
+  error && (
+    error.errcode === 5 || error.errcode === 6
+    || /database is locked|database table is locked|SQLITE_BUSY/i.test(String(error.message ?? ''))
+  ),
+);
+async function beginImmediateWithRetry(db, { maxAttempts = 6, baseDelayMs = 50, maxDelayMs = 1000 } = {}) {
+  const attempts = Math.max(1, Number(maxAttempts) || 1);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      return;
+    } catch (error) {
+      if (!isSqliteBusyError(error) || attempt >= attempts) throw error;
+      const delay = Math.min(maxDelayMs, baseDelayMs * (2 ** (attempt - 1))) + Math.floor(Math.random() * 40);
+      await sleep(delay);
+    }
+  }
+}
 const exists = path => access(path).then(() => true, () => false);
-const chars = text => Array.from(text);
 const lockKey = path => process.platform === 'win32' ? path.toLowerCase() : path;
 function identity(value, name) {
   if (typeof value !== 'string' || !value.length || value.length > 128 || /[\\/\x00-\x1f]/.test(value) || value === '.' || value === '..')
@@ -27,9 +46,12 @@ const normalizeLevel = (level = 'L1') => {
   if (!/^L[1-9]\d*$/.test(normalized) || !Number.isSafeInteger(Number(normalized.slice(1)))) throw fail('INVALID_LEVEL', 'Expected L1..Ln');
   return normalized;
 };
-const levelNumber = level => Number(normalizeLevel(level).slice(1));
 const entryPath = id => `entries/${encodeURIComponent(identity(id, 'entry id'))}.md`;
 const botPath = id => `bots/${encodeURIComponent(identity(id, 'botId'))}/记忆库.md`;
+// Idempotency receipts are fanned out over 256 directories. In one flat directory every commit
+// rewrites a tree object listing every receipt ever written: per-write cost grows with history.
+const operationPath = operationId => { const h = hash(operationId); return `.operations/${h.slice(0, 2)}/${h.slice(2)}.json`; };
+const flatOperationPath = operationId => `.operations/${hash(operationId)}.json`;
 const opaqueId = (value, name) => {
   if (typeof value !== 'string' || !value.length) throw fail('INVALID_ID', `${name} must be nonempty text`);
   return value;
@@ -58,19 +80,67 @@ async function serial(key, work) {
   queues.set(key, tail);
   try { return await result; } finally { if (queues.get(key) === tail) queues.delete(key); }
 }
-async function git(directory, args, { input, env = {} } = {}) {
+async function gitBuffer(directory, args, { input, env = {} } = {}) {
   return new Promise((yes, no) => {
     const child = spawn('git', ['-c', 'core.autocrlf=false', '-c', 'core.quotepath=false', '-c', 'commit.gpgsign=false', '-C', directory, ...args], {
-      windowsHide: true, env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true, env: { ...process.env, ...env, LC_ALL: 'C', LANGUAGE: 'C' }, stdio: ['pipe', 'pipe', 'pipe'],
     });
     const out = [], err = [];
     child.stdout.on('data', data => out.push(data)); child.stderr.on('data', data => err.push(data));
     child.on('error', no);
-    child.on('close', code => code === 0 ? yes(Buffer.concat(out).toString('utf8'))
+    child.on('close', code => code === 0 ? yes(Buffer.concat(out))
       : no(fail('GIT_ERROR', `git ${args[0]} (${code}): ${Buffer.concat(err).toString('utf8').trim()}`)));
     child.stdin.on('error', () => {});
     child.stdin.end(input);
   });
+}
+async function git(directory, args, opts = {}) {
+  return (await gitBuffer(directory, args, opts)).toString('utf8');
+}
+function parseOperationTrailer(body) {
+  const lines = String(body ?? '').replace(/\r\n/g, '\n').split('\n');
+  let opId = null;
+  let receiptLine = null;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (receiptLine === null && line.startsWith('Operation-Receipt: ')) {
+      receiptLine = line.slice('Operation-Receipt: '.length);
+    } else if (opId === null && line.startsWith('Operation-Id: ')) {
+      opId = line.slice('Operation-Id: '.length).trim();
+    }
+    if (opId !== null && receiptLine !== null) break;
+  }
+  if (!receiptLine) return null;
+  try {
+    const receipt = JSON.parse(receiptLine);
+    if (!receipt || typeof receipt !== 'object') return null;
+    const operationId = receipt.operationId || opId;
+    if (!operationId || (opId && receipt.operationId && receipt.operationId !== opId)) return null;
+    return { operationId, receipt, receiptJson: receiptLine };
+  } catch {
+    return null;
+  }
+}
+function parseCatFileBatch(buf) {
+  const items = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    const nl = buf.indexOf(0x0a, pos);
+    if (nl < 0) break;
+    const header = buf.subarray(pos, nl).toString('utf8');
+    pos = nl + 1;
+    if (header.endsWith(' missing')) {
+      items.push(null);
+      continue;
+    }
+    const parts = header.split(' ');
+    const size = Number(parts[2]);
+    if (!Number.isSafeInteger(size) || size < 0 || pos + size > buf.length) break;
+    const text = buf.subarray(pos, pos + size).toString('utf8');
+    pos += size + 1; // trailing LF
+    items.push(text);
+  }
+  return items;
 }
 function sourcesDb(path) {
   const db = new DatabaseSync(path);
@@ -91,18 +161,20 @@ function putSource(db, record) {
 
 /** P1/P2 storage and coordination only. No model calls, Persona replacement, or live-service hooks. */
 export class SharedGitMem {
-  constructor({ authorityDir, deviceDir, directory, presetsDir = presetRoot, syncIntervalMs = 1000 } = {}) {
+  constructor({ authorityDir, deviceDir, directory, presetsDir = presetRoot, syncIntervalMs = 1000, sharedSourcesDb = false, syncWorkspaces = true, lockRetry = {} } = {}) {
     if (!authorityDir || !(deviceDir ?? directory)) throw new Error('authorityDir and deviceDir are required');
     this.authorityDir = resolve(authorityDir); this.deviceDir = resolve(deviceDir ?? directory);
     if (this.authorityDir === this.deviceDir) throw new Error('Authority and device directories must differ');
-    this.presetsDir = resolve(presetsDir); this.syncIntervalMs = syncIntervalMs;
+    this.presetsDir = resolve(presetsDir); this.syncIntervalMs = syncIntervalMs; this.sharedSourcesDb = Boolean(sharedSourcesDb);
+    this.syncWorkspaces = syncWorkspaces !== false;
+    this.lockRetry = { maxAttempts: 6, baseDelayMs: 50, maxDelayMs: 1000, ...lockRetry };
     this.workspacesDir = join(this.deviceDir, 'workspaces'); this.connections = new Map(); this.pending = new Set();
+    this.registeredBots = new Set(); this._receiptStmts = null;
     this.closed = false; this.initializing = null; this.accepting = true; this.closing = null;
     this.calls = new AsyncLocalStorage();
-    // Public reads and connection setup own native handles just as writes do.
     // Nested calls remain in the already admitted operation during shutdown.
-    for (const method of ['init', 'connect', 'disconnect', 'readSource', 'listSources', 'listSourceRecords', 'syncSources', 'readBotEntry',
-      'readSelfCanvas', 'lookupSelfCanvasOperation', 'readEntry', 'readRef', 'entries', 'botEntries', 'search', 'buildSystemPrefix']) {
+    for (const method of ['init', 'connect', 'disconnect', 'shardOperationReceipts', 'readSource', 'listSources', 'listSourceRecords', 'maxSourceRowid', 'syncSources', 'readBotEntry',
+      'readSelfCanvas', 'lookupSelfCanvasOperation', 'readEntry', 'readRef', 'entries', 'botEntries']) {
       const invoke = this[method].bind(this);
       this[method] = (...args) => this._track(() => invoke(...args));
     }
@@ -121,12 +193,28 @@ export class SharedGitMem {
   async init({ botIds = [] } = {}) {
     if (this.closed) throw fail('CLOSED', 'SharedGitMem is closed');
     this.initializing ??= (async () => {
-      await mkdir(this.authorityDir, { recursive: true }); await mkdir(this.workspacesDir, { recursive: true });
-      this.raw = sourcesDb(join(this.deviceDir, 'sources.sqlite'));
+      await mkdir(this.authorityDir, { recursive: true });
+      if (this.syncWorkspaces) await mkdir(this.workspacesDir, { recursive: true });
       // SQLite holds only L0 and the cross-process transaction lock, never L prose or semantic indexes.
       this.authorityRaw = sourcesDb(join(this.authorityDir, 'sources.sqlite'));
+      this.raw = this.sharedSourcesDb ? this.authorityRaw : sourcesDb(join(this.deviceDir, 'sources.sqlite'));
       this.coordinator = new DatabaseSync(join(this.authorityDir, '.gitmem-coordination.sqlite'));
-      this.coordinator.exec('PRAGMA busy_timeout=30000; CREATE TABLE IF NOT EXISTS mutex(id INTEGER PRIMARY KEY)');
+      this.coordinator.exec(`PRAGMA busy_timeout=30000;
+        CREATE TABLE IF NOT EXISTS mutex(id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS operation_receipts(
+          operation_id TEXT PRIMARY KEY,
+          commit_id TEXT NOT NULL,
+          bot_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          digest TEXT NOT NULL,
+          receipt_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS receipt_index_meta(
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );`);
       await this._authority(async () => {
         const repository = await exists(join(this.authorityDir, '.git'));
         if (repository && !(await this._show(this.authorityDir, 'HEAD', '.gitmem-format')))
@@ -134,33 +222,64 @@ export class SharedGitMem {
         if (!repository) {
           const [instructions, tail] = await Promise.all([readFile(join(this.presetsDir, guide)), readFile(join(this.presetsDir, seed))]);
           await git(this.authorityDir, ['init', '-b', 'main']);
-          await this._commit(new Map([
+          const initCommit = await this._commit(new Map([
             ['.gitmem-format', 'shared-gitmem/1\n'], ['.gitignore', '/sources.sqlite*\n/.gitmem-coordination.sqlite*\n'],
             ['.gitattributes', '* -text\n'],
             [guide, instructions], [seed, tail],
           ]), 'Initialize shared GitMem', 'shared-gitmem');
+          this._setReceiptMeta('indexed_head', initCommit);
         } else await this._materialize(await this._head());
       });
     })();
     await this.initializing;
-    for (const botId of botIds) await this.sync(botId);
+    for (const botId of botIds) {
+      if (this.syncWorkspaces) await this.sync(botId);
+      else await this._ensureBotRegistered(botId);
+    }
     return this;
   }
   async _authority(work) {
     return serial(`authority:${lockKey(this.authorityDir)}`, async () => {
       // A real transaction releases its lock on process exit. Same-process calls queue before BEGIN.
-      this.coordinator.exec('BEGIN IMMEDIATE');
+      await beginImmediateWithRetry(this.coordinator, this.lockRetry);
       try { const result = await work(); this.coordinator.exec('COMMIT'); return result; }
-      catch (error) { this.coordinator.exec('ROLLBACK'); throw error; }
+      catch (error) { try { this.coordinator.exec('ROLLBACK'); } catch {} throw error; }
     });
   }
-  async _head(directory = this.authorityDir) { return (await git(directory, ['rev-parse', '--verify', 'HEAD'])).trim(); }
+  async _head(directory = this.authorityDir) {
+    const gitDir = join(directory, '.git');
+    try {
+      const headRaw = (await readFile(join(gitDir, 'HEAD'), 'utf8')).trim();
+      if (/^[0-9a-f]{40}$/i.test(headRaw)) return headRaw.toLowerCase();
+      if (headRaw.startsWith('ref:')) {
+        const refRel = headRaw.slice(4).trim();
+        if (refRel && !refRel.includes('..')) {
+          try {
+            const refHash = (await readFile(join(gitDir, refRel), 'utf8')).trim();
+            if (/^[0-9a-f]{40}$/i.test(refHash)) return refHash.toLowerCase();
+          } catch {
+            const packed = await readFile(join(gitDir, 'packed-refs'), 'utf8');
+            for (const line of packed.split('\n')) {
+              if (!line || line[0] === '#' || line[0] === '^') continue;
+              const sp = line.indexOf(' ');
+              if (sp > 0 && line.slice(sp + 1).trim() === refRel) {
+                const cand = line.slice(0, sp).trim();
+                if (/^[0-9a-f]{40}$/i.test(cand)) return cand.toLowerCase();
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+    return (await git(directory, ['rev-parse', '--verify', 'HEAD'])).trim();
+  }
   async _revision(directory, rev = 'HEAD') {
+    if (rev === 'HEAD') return this._head(directory);
     return (await git(directory, ['rev-parse', '--verify', '--end-of-options', `${rev}^{commit}`])).trim();
   }
   async _show(directory, rev, file) {
     try {
-      const commit = /^[0-9a-f]{40}$/.test(rev) ? rev : await this._revision(directory, rev);
+      const commit = /^[0-9a-f]{40}$/i.test(rev) ? rev.toLowerCase() : await this._revision(directory, rev);
       return await git(directory, ['cat-file', 'blob', `${commit}:${file}`]);
     }
     catch (error) { if (error.code === 'GIT_ERROR' && /does not exist|Not a valid object|Needed a single revision|invalid object name|bad revision/.test(error.message)) return null; throw error; }
@@ -168,43 +287,78 @@ export class SharedGitMem {
   async _materialize(head) {
     await git(this.authorityDir, ['read-tree', '--reset', '-u', head]); this.materializedHead = head;
   }
-  async _commit(changes, message, botId) {
-    let parent; try { parent = await this._head(); } catch (error) { if (error.code !== 'GIT_ERROR') throw error; }
+  async _materializeDelta(head, paths) {
+    if (!Array.isArray(paths) || !paths.length) return this._materialize(head);
+    try {
+      await git(this.authorityDir, ['checkout', '-f', '-q', head, '--', ...paths], {
+        env: { GIT_LITERAL_PATHSPECS: '1' },
+      });
+      this.materializedHead = head;
+    } catch {
+      await this._materialize(head);
+    }
+  }
+  async _commit(changes, message, botId, expectedParent = undefined) {
+    let parent = expectedParent;
+    if (parent === undefined) {
+      try { parent = await this._head(); } catch (error) { if (error.code !== 'GIT_ERROR') throw error; }
+    }
     const index = join(this.authorityDir, '.git', `lmem-index-${randomUUID()}`);
     const env = { GIT_INDEX_FILE: index, GIT_AUTHOR_NAME: botId, GIT_AUTHOR_EMAIL: 'memory@local.invalid',
       GIT_COMMITTER_NAME: 'SharedGitMem', GIT_COMMITTER_EMAIL: 'memory@local.invalid' };
     try {
       await git(this.authorityDir, ['read-tree', ...(parent ? [parent] : ['--empty'])], { env });
-      for (const [file, bytes] of changes) {
-        const object = (await git(this.authorityDir, ['hash-object', '-w', '--stdin'], { input: bytes, env })).trim();
-        await git(this.authorityDir, ['update-index', '--add', '--cacheinfo', '100644', object, file], { env });
+      const entries = [...changes.entries()];
+      if (entries.length) {
+        const oids = await Promise.all(entries.map(([, bytes]) =>
+          git(this.authorityDir, ['hash-object', '-w', '--stdin'], { input: bytes, env }).then(out => out.trim()),
+        ));
+        const indexInfo = entries.map(([file], i) => `100644 blob ${oids[i]}\t${file}\0`).join('');
+        await git(this.authorityDir, ['update-index', '-z', '--index-info'], { input: indexInfo, env });
       }
       const tree = (await git(this.authorityDir, ['write-tree'], { env })).trim();
       const commit = (await git(this.authorityDir, ['commit-tree', tree, ...(parent ? ['-p', parent] : [])], { input: message + '\n', env })).trim();
       await git(this.authorityDir, ['update-ref', 'refs/heads/main', commit, parent ?? '0'.repeat(40)]);
-      await this._materialize(commit);
+      if (parent && this.materializedHead === parent) await this._materializeDelta(commit, entries.map(([file]) => file));
+      else await this._materialize(commit);
       return commit;
     } finally { await rm(index, { force: true }); await rm(index + '.lock', { force: true }); }
   }
-  async _withBot(botId, work) {
+  async _ensureBotRegistered(botId) {
     identity(botId, 'botId'); await this.init();
+    if (this.registeredBots.has(botId)) return;
+    await this._authority(async () => {
+      const head = await this._head();
+      if (!(await this._show(this.authorityDir, head, botPath(botId)))) {
+        let template;
+        try { template = await readFile(join(this.presetsDir, '记忆库.template.md'), 'utf8'); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; template = '# <位置id> 的记忆库\n\n关注的主题与进入共同库的 ref 写在这里。\n'; }
+        const commit = await this._commit(new Map([[botPath(botId), template.replaceAll('<位置id>', botId)]]), `Register Bot ${botId}`, botId, head);
+        if (this._getReceiptMeta('indexed_head') === head) this._setReceiptMeta('indexed_head', commit);
+      }
+      this.registeredBots.add(botId);
+    });
+  }
+  async _withBot(botId, work, { requireWorkspace = true } = {}) {
+    identity(botId, 'botId'); await this.init();
+    if (!requireWorkspace && !this.syncWorkspaces) {
+      await this._ensureBotRegistered(botId);
+      return work(null);
+    }
     const directory = join(this.workspacesDir, encodeURIComponent(botId));
     return serial(`workspace:${lockKey(directory)}`, async () => {
+      await mkdir(this.workspacesDir, { recursive: true });
       if (!(await exists(join(directory, '.git')))) {
-        await this._authority(async () => {
-          if (!(await this._show(this.authorityDir, 'HEAD', botPath(botId)))) {
-            let template;
-            try { template = await readFile(join(this.presetsDir, '记忆库.template.md'), 'utf8'); }
-            catch (error) { if (error.code !== 'ENOENT') throw error; template = '# <位置id> 的记忆库\n\n关注的主题与进入共同库的 ref 写在这里。\n'; }
-            await this._commit(new Map([[botPath(botId), template.replaceAll('<位置id>', botId)]]), `Register Bot ${botId}`, botId);
-          }
-          await git(this.workspacesDir, ['clone', '--no-hardlinks', this.authorityDir, directory]);
-        });
+        await this._ensureBotRegistered(botId);
+        // Run git clone outside the global SQLite authority mutex so large repos
+        // never starve concurrent writers across processes (per-bot serial still guards directory).
+        await git(this.workspacesDir, ['clone', '--no-hardlinks', this.authorityDir, directory]);
       }
       return work(directory);
     });
   }
   _rawSync() {
+    if (this.raw === this.authorityRaw) return { uploaded: 0, downloaded: 0 };
     const cursor = this.raw.prepare('SELECT localCursor,remoteCursor FROM sync_state WHERE authority=?').get(this.authorityDir) ?? { localCursor: 0, remoteCursor: 0 };
     const localEnd = this.raw.prepare('SELECT COALESCE(MAX(rowid),0) AS value FROM sources').get().value;
     const remoteEnd = this.authorityRaw.prepare('SELECT COALESCE(MAX(rowid),0) AS value FROM sources').get().value;
@@ -236,27 +390,40 @@ export class SharedGitMem {
   async _dirty(directory) { return Boolean((await git(directory, ['status', '--porcelain', '--untracked-files=all'])).trim()); }
   async _advance(directory, head = null) {
     head ??= await this._head();
+    const local = await this._head(directory);
     // Keep every clean sync inside the admitted advancement boundary, including
     // a no-op. Equal heads need neither network fetch nor destructive reset.
-    if (await this._head(directory) === head) return head;
+    if (local === head) return head;
     await git(directory, ['fetch', '--quiet', 'origin', 'main']);
-    await this._assertBaseline(directory, head);
-    await git(directory, ['reset', '--hard', head]);
+    await this._assertBaseline(directory, head, local);
+    try {
+      await git(directory, ['read-tree', '-m', '-u', local, head]);
+      await git(directory, ['update-ref', 'HEAD', head, local]);
+    } catch {
+      await git(directory, ['reset', '--hard', head]);
+    }
     return head;
   }
-  async _assertBaseline(directory, head = null) {
-    const local = await this._head(directory);
+  async _assertBaseline(directory, head = null, local = null) {
+    local ??= await this._head(directory);
+    head ??= await this._head();
+    if (local === head) return local;
     // A clone may not yet have the newest objects. Verify ancestry in authority,
     // which contains every accepted base; private commits are absent or divergent.
-    try { await git(this.authorityDir, ['merge-base', '--is-ancestor', local, head ?? await this._head()]); }
+    try { await git(this.authorityDir, ['merge-base', '--is-ancestor', local, head]); }
     catch { throw fail('WORKSPACE_DIVERGED', 'Workspace has private commits or authority history changed; reconcile explicitly before sync'); }
+    return local;
   }
   async _receipt(directory, receipt, commitId, replayed) {
     let workspaceUpdated = false, syncError;
     try {
       this._rawSync();
-      await this._materialize(await this._head());
-      if (!(await this._dirty(directory))) { await this._advance(directory); workspaceUpdated = true; }
+      const head = await this._head();
+      if (this.materializedHead !== head) await this._materialize(head);
+      if (directory && this.syncWorkspaces && !(await this._dirty(directory))) {
+        await this._advance(directory, head);
+        workspaceUpdated = true;
+      }
     } catch (error) { syncError = { code: error.code, message: error.message }; }
     return { ...receipt, commitId, replayed, workspaceUpdated, ...(syncError ? { syncError } : {}) };
   }
@@ -298,11 +465,11 @@ export class SharedGitMem {
     });
     await this.init();
     let added = 0;
-    this.raw.exec('BEGIN IMMEDIATE');
+    await beginImmediateWithRetry(this.raw, this.lockRetry);
     try {
       for (const record of batch) if (putSource(this.raw, record)) added++;
       this.raw.exec('COMMIT');
-    } catch (error) { this.raw.exec('ROLLBACK'); throw error; }
+    } catch (error) { try { this.raw.exec('ROLLBACK'); } catch {} throw error; }
     if (sync && this.connections.size) await this.sync(this.connections.keys().next().value);
     return { added, sourceIds: batch.map(record => record.sourceId) };
   }); }
@@ -314,7 +481,13 @@ export class SharedGitMem {
   async listSources() { await this.init(); return this.raw.prepare('SELECT record FROM sources ORDER BY rowid').all().map(row => JSON.parse(row.record)); }
   async syncSources() {
     await this.init();
+    if (this.raw === this.authorityRaw) return { uploaded: 0, downloaded: 0 };
     return this._authority(() => this._rawSync());
+  }
+  async maxSourceRowid() {
+    await this.init();
+    const row = this.raw.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM sources').get();
+    return Number(row?.m || 0);
   }
   async listSourceRecords({ after = 0, limit = 1000 } = {}) {
     if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 10000)
@@ -324,25 +497,190 @@ export class SharedGitMem {
     const records = rows.slice(0, limit).map(row => ({ cursor: row.cursor, record: JSON.parse(row.record), digest: row.digest }));
     return { records, cursor: records.at(-1)?.cursor ?? after, hasMore: rows.length > limit };
   }
+  _getReceiptStmts() {
+    this._receiptStmts ??= {
+      getMeta: this.coordinator.prepare('SELECT value FROM receipt_index_meta WHERE key=?'),
+      setMeta: this.coordinator.prepare('INSERT OR REPLACE INTO receipt_index_meta(key,value) VALUES (?,?)'),
+      delMeta: this.coordinator.prepare('DELETE FROM receipt_index_meta WHERE key=?'),
+      getReceipt: this.coordinator.prepare('SELECT commit_id,receipt_json FROM operation_receipts WHERE operation_id=?'),
+      insertReceipt: this.coordinator.prepare(`
+        INSERT OR IGNORE INTO operation_receipts(operation_id,commit_id,bot_id,kind,target_id,digest,receipt_json,created_at)
+        VALUES (?,?,?,?,?,?,?,?)
+      `),
+      updateCommit: this.coordinator.prepare('UPDATE operation_receipts SET commit_id=? WHERE operation_id=?'),
+      clearReceipts: this.coordinator.prepare('DELETE FROM operation_receipts'),
+    };
+    return this._receiptStmts;
+  }
+  _getReceiptMeta(key) { return this._getReceiptStmts().getMeta.get(key)?.value ?? null; }
+  _setReceiptMeta(key, value) { this._getReceiptStmts().setMeta.run(key, value); }
+  _recordOperationReceipt({ commitId, receipt, receiptJson, createdAt }) {
+    const json = receiptJson ?? JSON.stringify(receipt);
+    this._getReceiptStmts().insertReceipt.run(
+      String(receipt.operationId),
+      String(commitId ?? ''),
+      String(receipt.botId ?? ''),
+      String(receipt.kind ?? ''),
+      String(receipt.id ?? ''),
+      String(receipt.digest ?? ''),
+      json,
+      String(createdAt ?? new Date().toISOString()),
+    );
+  }
+  async _indexTrailersInRange(rangeArg) {
+    const raw = await git(this.authorityDir, ['log', '--format=%H%x1f%aI%x1f%B%x1e', '--grep=Operation-Id:', '--fixed-strings', rangeArg]);
+    if (!raw) return;
+    for (const chunk of raw.split('\x1e')) {
+      if (!chunk.trim()) continue;
+      const f1 = chunk.indexOf('\x1f');
+      if (f1 < 0) continue;
+      const f2 = chunk.indexOf('\x1f', f1 + 1);
+      if (f2 < 0) continue;
+      const commitId = chunk.slice(0, f1).trim();
+      const createdAt = chunk.slice(f1 + 1, f2).trim();
+      const body = chunk.slice(f2 + 1);
+      const parsed = parseOperationTrailer(body);
+      if (parsed) this._recordOperationReceipt({ commitId, receipt: parsed.receipt, receiptJson: parsed.receiptJson, createdAt });
+    }
+  }
+  async _indexLegacyOperationsAt(head, paths = null) {
+    let specs = [];
+    if (paths === null) {
+      const listing = await git(this.authorityDir, ['ls-tree', '-r', '-z', head, '--', '.operations/']);
+      if (!listing) { this.flatReceipts = false; return; }
+      let hasFlat = false;
+      for (const line of listing.split('\0')) {
+        const m = /^100644 blob ([0-9a-f]{40,64})\t(\.operations\/(?:[0-9a-f]{2}\/)?[0-9a-f]+\.json)$/.exec(line);
+        if (!m) continue;
+        if (/^\.operations\/[0-9a-f]{64}\.json$/.test(m[2])) hasFlat = true;
+        specs.push(m[1]);
+      }
+      this.flatReceipts = hasFlat;
+    } else {
+      specs = paths.map(p => `${head}:${p}`);
+    }
+    if (!specs.length) return;
+    const batchBuf = await gitBuffer(this.authorityDir, ['cat-file', '--batch'], { input: specs.join('\n') + '\n' });
+    for (const text of parseCatFileBatch(batchBuf)) {
+      if (!text) continue;
+      try {
+        const receipt = JSON.parse(text);
+        if (receipt && typeof receipt.operationId === 'string' && receipt.operationId) {
+          this._recordOperationReceipt({ commitId: '', receipt, receiptJson: JSON.stringify(receipt), createdAt: '' });
+        }
+      } catch {}
+    }
+  }
+  async _syncReceiptIndex(authorityHead) {
+    const indexedHead = this._getReceiptMeta('indexed_head');
+    if (indexedHead === authorityHead) return;
+    if (indexedHead) {
+      let isAncestor = false;
+      try {
+        await git(this.authorityDir, ['merge-base', '--is-ancestor', indexedHead, authorityHead]);
+        isAncestor = true;
+      } catch {}
+      if (isAncestor) {
+        await this._indexTrailersInRange(`${indexedHead}..${authorityHead}`);
+        const changedOps = await git(this.authorityDir, ['diff-tree', '-r', '-z', '--diff-filter=AM', '--name-only', indexedHead, authorityHead, '--', '.operations/']);
+        const opPaths = changedOps.split('\0').filter(p => /^\.operations\/(?:[0-9a-f]{2}\/)?[0-9a-f]+\.json$/.test(p));
+        if (opPaths.length) await this._indexLegacyOperationsAt(authorityHead, opPaths);
+        this._setReceiptMeta('indexed_head', authorityHead);
+        return;
+      }
+      this._getReceiptStmts().clearReceipts.run();
+      this._getReceiptStmts().delMeta.run('indexed_head');
+    }
+    await this._indexTrailersInRange(authorityHead);
+    await this._indexLegacyOperationsAt(authorityHead, null);
+    this._setReceiptMeta('indexed_head', authorityHead);
+  }
+  async _lookupOperationReceipt(authorityHead, operationId) {
+    await this._syncReceiptIndex(authorityHead);
+    const row = this._getReceiptStmts().getReceipt.get(operationId);
+    if (!row) return null;
+    const receipt = JSON.parse(row.receipt_json);
+    let commitId = row.commit_id;
+    if (!commitId) {
+      const legacy = await this._operationReceipt(authorityHead, operationId);
+      if (legacy) {
+        commitId = (await git(this.authorityDir, ['log', '-1', '--format=%H', authorityHead, '--', legacy.path])).trim();
+      } else {
+        commitId = authorityHead;
+      }
+      if (commitId) this._getReceiptStmts().updateCommit.run(commitId, operationId);
+    }
+    return { receipt, commitId };
+  }
   async _operation(directory, { botId, operationId, digest, kind, id }, build) {
-    const path = `.operations/${hash(operationId)}.json`;
     return this._authority(async () => {
-      const previous = await this._show(this.authorityDir, 'HEAD', path);
-      if (previous) {
-        const receipt = JSON.parse(previous);
+      const authorityHead = await this._head();
+      const stored = await this._lookupOperationReceipt(authorityHead, operationId);
+      if (stored) {
+        const { receipt, commitId } = stored;
         if (receipt.digest !== digest) throw fail('OPERATION_CONFLICT', `operationId reused with different input: ${operationId}`);
-        const commitId = (await git(this.authorityDir, ['log', '-1', '--format=%H', 'HEAD', '--', path])).trim();
         return this._receipt(directory, receipt, commitId, true);
       }
-      await this._assertBaseline(directory);
+      const base = directory ? await this._assertBaseline(directory, authorityHead) : authorityHead;
       this._rawSync();
-      const base = await this._head(directory);
-      const { file, text, extraFiles = [], message, status = 'normal', result } = await build(base);
+      const { file, text, extraFiles = [], message, status = 'normal', result } = await build(base, authorityHead);
       const receipt = { botId, operationId, digest, kind, id, status,
         ...(result === undefined ? {} : { result }) };
-      const fileMap = new Map([[file, text], ...extraFiles, [path, JSON.stringify(receipt, null, 2) + '\n']]);
-      const commitId = await this._commit(fileMap, message || `${botId} ${operationId}: ${kind} ${id}`, botId);
+      const fileMap = new Map([[file, text], ...extraFiles]);
+      if (/[\r\n]/.test(String(operationId))) throw fail('INVALID_ID', 'operationId must be single-line text');
+      const subject = (message || `${botId} ${operationId}: ${kind} ${id}`).replace(/\r\n/g, '\n').trim();
+      const receiptJson = JSON.stringify(receipt);
+      const commitMsg = `${subject}\n\nOperation-Id: ${operationId}\nOperation-Receipt: ${receiptJson}`;
+      const commitId = await this._commit(fileMap, commitMsg, botId, authorityHead);
+      this._recordOperationReceipt({ commitId, receipt, receiptJson });
+      this._setReceiptMeta('indexed_head', commitId);
       return this._receipt(directory, receipt, commitId, false);
+    });
+  }
+  /**
+   * Legacy read-only lookup for `.operations/<hash>.json` receipts (fanned-out or flat) at `rev`.
+   */
+  async _operationReceipt(rev, operationId) {
+    if (this.flatReceipts === undefined) {
+      const listing = await git(this.authorityDir, ['ls-tree', '--name-only', '-z', rev, '.operations/']).catch(() => '');
+      this.flatReceipts = listing.split('\0').some(name => /^\.operations\/[0-9a-f]{64}\.json$/.test(name));
+    }
+    for (const path of this.flatReceipts ? [operationPath(operationId), flatOperationPath(operationId)] : [operationPath(operationId)]) {
+      const text = await this._show(this.authorityDir, rev, path);
+      if (text) return { path, text };
+    }
+    return null;
+  }
+  /**
+   * One commit that moves every flat `.operations/<hash>.json` receipt into its fan-out directory.
+   * Blobs are reused, history is kept, replays keep working; running it again is a no-op.
+   */
+  async shardOperationReceipts() {
+    await this.init();
+    return this._authority(async () => {
+      const head = await this._head();
+      const listing = await git(this.authorityDir, ['ls-tree', '-z', head, '.operations/']).catch(() => '');
+      const flat = listing.split('\0').map(line => /^100644 blob ([0-9a-f]{40,64})\t\.operations\/([0-9a-f]{64})\.json$/.exec(line)).filter(Boolean);
+      if (!flat.length) { this.flatReceipts = false; return { moved: 0, head }; }
+      const index = join(this.authorityDir, '.git', `lmem-index-${randomUUID()}`);
+      const env = { GIT_INDEX_FILE: index, GIT_AUTHOR_NAME: 'shared-gitmem', GIT_AUTHOR_EMAIL: 'memory@local.invalid',
+        GIT_COMMITTER_NAME: 'SharedGitMem', GIT_COMMITTER_EMAIL: 'memory@local.invalid' };
+      try {
+        await git(this.authorityDir, ['read-tree', head], { env });
+        const zero = '0'.repeat(flat[0][1].length);
+        // --index-info records: mode 0 removes the flat path, the second record adds the same blob at its new path.
+        const moves = flat.map(([, oid, h]) =>
+          `0 ${zero}\t.operations/${h}.json\x00` + `100644 blob ${oid}\t.operations/${h.slice(0, 2)}/${h.slice(2)}.json\x00`).join('');
+        await git(this.authorityDir, ['update-index', '-z', '--index-info'], { input: moves, env });
+        const tree = (await git(this.authorityDir, ['write-tree'], { env })).trim();
+        const commit = (await git(this.authorityDir, ['commit-tree', tree, '-p', head],
+          { input: `Fan out ${flat.length} operation receipts\n`, env })).trim();
+        await git(this.authorityDir, ['update-ref', 'refs/heads/main', commit, head]);
+        await this._materialize(commit);
+        this.flatReceipts = false;
+        if (this._getReceiptMeta('indexed_head') === head) this._setReceiptMeta('indexed_head', commit);
+        return { moved: flat.length, head: commit };
+      } finally { await rm(index, { force: true }); await rm(index + '.lock', { force: true }); }
     });
   }
   writeEntry(input) { return this._track(async () => {
@@ -356,15 +694,17 @@ export class SharedGitMem {
     const metadata = Object.fromEntries(metadataKeys.filter(key => input[key] !== undefined).map(key => [key, input[key]]));
     const digest = hash(canonical({ kind: 'entry', botId, id: input.id ?? null, level, title: input.title ?? null, content, refs, baseRev: input.baseRev ?? null,
       ...(Object.keys(metadata).length ? { metadata } : {}) }));
-    return this._withBot(botId, directory => this._operation(directory, { botId, operationId, digest, kind: 'entry', id }, async base => {
+    return this._withBot(botId, directory => this._operation(directory, { botId, operationId, digest, kind: 'entry', id }, async (base, currentRev) => {
       const requestedBase = input.baseRev ?? base;
       // Resolve symbolic refs in the caller's workspace, preserving HEAD and
       // named-ref semantics. Accepted commit objects may exist only at authority.
-      const baselineCommit = /^[a-f0-9]{40}$/i.test(requestedBase) ? requestedBase : await this._revision(directory, requestedBase);
-      const baseRev = await this._revision(this.authorityDir, baselineCommit);
-      const file = entryPath(id), baselineText = await this._show(this.authorityDir, baseRev, file);
-      const currentRev = await this._head();
+      const baselineCommit = /^[a-f0-9]{40}$/i.test(requestedBase) ? requestedBase.toLowerCase() : await this._revision(directory ?? this.authorityDir, requestedBase);
+      const baseRev = (baselineCommit === base || baselineCommit === currentRev)
+        ? baselineCommit
+        : await this._revision(this.authorityDir, baselineCommit);
+      const file = entryPath(id);
       const currentText = await this._show(this.authorityDir, currentRev, file);
+      const baselineText = baseRev === currentRev ? currentText : await this._show(this.authorityDir, baseRev, file);
       const current = currentText ? parse(currentText) : null;
       const unverifiedRefs = (refs ?? current?.refs ?? []).filter(ref => ref.startsWith('src:') && !this.authorityRaw.prepare('SELECT 1 FROM sources WHERE sourceId=?').get(ref.slice(4)));
       const retainedMetadata = Object.fromEntries(metadataKeys.filter(key => current?.[key] !== undefined).map(key => [key, current[key]]));
@@ -388,28 +728,27 @@ export class SharedGitMem {
         : (await git(this.authorityDir, ['log', '-1', '--format=%H', currentRev, '--', file])).trim();
       return { file, text: serialize(entry), status: entry.status,
         result: { previousRev } };
-    }));
+    }), { requireWorkspace: false });
   }); }
   writeBotEntry({ botId, operationId = randomUUID(), content }) { return this._track(async () => {
     if (typeof content !== 'string') throw fail('INVALID_CONTENT', 'Bot entry content must be text');
     opaqueId(operationId, 'operationId');
     const digest = hash(canonical({ kind: 'bot', botId, content }));
     return this._withBot(botId, directory => this._operation(directory, { botId, operationId, digest, kind: 'bot', id: botId }, async () =>
-      ({ file: botPath(botId), text: content })));
+      ({ file: botPath(botId), text: content })), { requireWorkspace: false });
   }); }
   async lookupSelfCanvasOperation({ botId, operationId, command }) {
     identity(botId, 'botId'); opaqueId(operationId, 'operationId');
     if (command === undefined) throw fail('COMMAND_REQUIRED', 'A normalized command is required for canvas operation lookup');
     await this.init();
     const digest = hash(canonical({ kind: 'self-canvas-command', botId, command }));
-    const path = `.operations/${hash(operationId)}.json`;
     return this._authority(async () => {
-      const previous = await this._show(this.authorityDir, 'HEAD', path);
-      if (!previous) return null;
-      const receipt = JSON.parse(previous);
+      const authorityHead = await this._head();
+      const stored = await this._lookupOperationReceipt(authorityHead, operationId);
+      if (!stored) return null;
+      const { receipt, commitId } = stored;
       if (receipt.kind !== 'self-canvas' || receipt.botId !== botId || receipt.digest !== digest)
         throw fail('OPERATION_CONFLICT', `operationId reused with different input: ${operationId}`);
-      const commitId = (await git(this.authorityDir, ['log', '-1', '--format=%H', 'HEAD', '--', path])).trim();
       return { ...receipt, commitId, replayed: true };
     });
   }
@@ -419,13 +758,16 @@ export class SharedGitMem {
     const digest = command === undefined
       ? hash(canonical({ kind: 'self-canvas', botId, content, extraEntries }))
       : hash(canonical({ kind: 'self-canvas-command', botId, command }));
-    return this._withBot(botId, directory => this._operation(directory, { botId, operationId, digest, kind: 'self-canvas', id: 'TINA_SELF.md' }, async (base) => {
+    return this._withBot(botId, directory => this._operation(directory, { botId, operationId, digest, kind: 'self-canvas', id: 'TINA_SELF.md' }, async (base, currentRev) => {
       // Compare the actual document read by the caller, not the whole repository
       // HEAD: other bots may commit unrelated notes without invalidating this patch.
-      const baseRev = await this._revision(this.authorityDir, requestedBase ?? base);
-      const currentRev = await this._head();
-      const baselineText = await this._show(this.authorityDir, baseRev, 'TINA_SELF.md');
+      const targetBase = requestedBase ?? base;
+      const normalizedBase = typeof targetBase === 'string' && /^[a-f0-9]{40}$/i.test(targetBase) ? targetBase.toLowerCase() : targetBase;
+      const baseRev = (normalizedBase === base || normalizedBase === currentRev)
+        ? normalizedBase
+        : await this._revision(this.authorityDir, targetBase);
       const currentText = await this._show(this.authorityDir, currentRev, 'TINA_SELF.md');
+      const baselineText = baseRev === currentRev ? currentText : await this._show(this.authorityDir, baseRev, 'TINA_SELF.md');
       if (currentText !== baselineText) {
         throw Object.assign(fail('SELF_CANVAS_CONFLICT', 'TINA_SELF.md changed after it was read; reread and apply the patch again'),
           { baseRev, currentRev });
@@ -461,16 +803,17 @@ export class SharedGitMem {
         message: message || `${botId}: update TINA_SELF.md`,
         result,
       };
-    }));
+    }), { requireWorkspace: false });
   }); }
   async readSelfCanvas({ botId, rev = 'HEAD' } = {}) {
     await this.init();
     const read = async directory => {
-      const commitId = await this._revision(directory, rev ?? 'HEAD');
-      const content = await this._show(directory, commitId, 'TINA_SELF.md');
+      const dir = directory ?? this.authorityDir;
+      const commitId = await this._revision(dir, rev ?? 'HEAD');
+      const content = await this._show(dir, commitId, 'TINA_SELF.md');
       return { content, rev: commitId, exists: content !== null };
     };
-    return botId ? this._withBot(botId, read) : read(this.authorityDir);
+    return botId ? this._withBot(botId, read, { requireWorkspace: false }) : read(this.authorityDir);
   }
   async readBotEntry({ targetBotId, rev = 'HEAD' }) {
     await this.init(); const commitId = await this._revision(this.authorityDir, rev);
@@ -481,23 +824,25 @@ export class SharedGitMem {
   async readEntry({ id, rev, botId } = {}) {
     await this.init();
     const read = async directory => {
-      const commitId = await this._revision(directory, rev ?? 'HEAD');
-      const text = await this._show(directory, commitId, entryPath(id));
+      const dir = directory ?? this.authorityDir;
+      const commitId = await this._revision(dir, rev ?? 'HEAD');
+      const text = await this._show(dir, commitId, entryPath(id));
       if (text === null) throw fail('ENTRY_NOT_FOUND', `Entry not found: ${id}`);
       return { ...parse(text), rev: commitId };
     };
-    return botId ? this._withBot(botId, read) : read(this.authorityDir);
+    return botId ? this._withBot(botId, read, { requireWorkspace: false }) : read(this.authorityDir);
   }
   async readRef({ ref, botId, rev, expand = false, depth = 1 }, visited = new Set()) {
     if (ref === 'guide' || ref === `doc:${guide}`) {
       await this.init();
       const read = async directory => {
-        const commit = await this._revision(directory, rev ?? 'HEAD');
-        const content = await this._show(directory, commit, guide);
+        const dir = directory ?? this.authorityDir;
+        const commit = await this._revision(dir, rev ?? 'HEAD');
+        const content = await this._show(dir, commit, guide);
         if (content === null) throw fail('ENTRY_NOT_FOUND', 'Shared memory guide not found');
         return { kind: 'guide', ref: `doc:${guide}`, title: guide, content, rev: commit };
       };
-      return botId ? this._withBot(botId, read) : read(this.authorityDir);
+      return botId ? this._withBot(botId, read, { requireWorkspace: false }) : read(this.authorityDir);
     }
     if (ref === 'self' || ref === 'TINA_SELF.md') {
       const selfDoc = await this.readSelfCanvas({ botId, rev });
@@ -534,70 +879,16 @@ export class SharedGitMem {
   async entries({ botId, rev } = {}) {
     await this.init();
     const read = async directory => {
-      const commit = await this._revision(directory, rev ?? 'HEAD');
-      const paths = (await git(directory, ['ls-tree', '-r', '--name-only', commit, '--', 'entries/'])).trim().split('\n').filter(Boolean);
+      const dir = directory ?? this.authorityDir;
+      const commit = await this._revision(dir, rev ?? 'HEAD');
+      const paths = (await git(dir, ['ls-tree', '-r', '--name-only', commit, '--', 'entries/'])).trim().split('\n').filter(Boolean);
       const output = [];
       for (let at = 0; at < paths.length; at += 8) {
-        output.push(...await Promise.all(paths.slice(at, at + 8).map(async path => ({ ...parse(await this._show(directory, commit, path)), rev: commit }))));
+        output.push(...await Promise.all(paths.slice(at, at + 8).map(async path => ({ ...parse(await this._show(dir, commit, path)), rev: commit }))));
       }
       return output;
     };
-    return botId ? this._withBot(botId, read) : read(this.authorityDir);
-  }
-  async search({ query = '', botId, limit = 20, includeSources = true, includeBots = true, includeReasoning = false, onlyReasoning = false } = {}) {
-    if (typeof query !== 'string' || !Number.isSafeInteger(limit) || limit < 0) throw new Error('query must be text and limit a nonnegative integer');
-    if (limit === 0) return [];
-    await this.init();
-    const needle = query.toLowerCase(), matches = text => text.toLowerCase().includes(needle);
-    const excerpt = text => chars(text).slice(0, 240).join('');
-    const read = async directory => {
-      // L prose and Bot navigation come from one immutable Git snapshot. Search
-      // never advances a known workspace or mistakes authority HEAD for its view.
-      const rev = await this._revision(directory, 'HEAD');
-      const paths = (await git(directory, ['ls-tree', '-r', '-z', '--name-only', rev, '--', 'entries/', ...(includeBots ? ['bots/'] : [])]))
-        .split('\0').filter(Boolean);
-      const results = [];
-      for (const path of paths.filter(path => !onlyReasoning && path.startsWith('entries/'))) {
-        const entry = parse(await this._show(directory, rev, path));
-        if (matches(`${entry.title}\n${entry.content}\n${entry.refs.join(' ')}`)) results.push({
-          kind: 'entry', id: entry.id, title: entry.title, level: entry.level, ref: `${entry.level}:${entry.id}`,
-          status: entry.status, rev, excerpt: excerpt(entry.content),
-        });
-        if (results.length === limit) return results;
-      }
-      if (includeSources || onlyReasoning) {
-        // Originals are independently immutable and may arrive before any L1
-        // exists. Only this device's received L0 is searchable; no implicit pull.
-        const rows = this.raw.prepare('SELECT record,digest FROM sources ORDER BY rowid').all();
-        for (const row of rows) {
-          const source = JSON.parse(row.record);
-          const sourceKind = source.kind ?? 'conversation';
-          const reasoning=typeof source.reasoning==='string'?source.reasoning:'';
-          const reasoningMatch=!!reasoning&&matches(reasoning);
-          if(onlyReasoning?!reasoningMatch:!matches(`${source.sourceId}\n${source.title ?? ''}\n${source.content}\n${source.role ?? ''}\n${sourceKind}`)&&!((includeReasoning||onlyReasoning)&&reasoningMatch))continue;
-          results.push({ kind: 'source', sourceKind, sourceId: source.sourceId, ref: `src:${source.sourceId}`,
-            title: source.title ?? `${sourceKind === 'handoff' ? '交接过渡参考' : '原文'} · ${source.sourceId}`, rev: null, digest: row.digest,
-            derived: sourceKind === 'handoff', transitional: sourceKind === 'handoff',
-            ...((includeReasoning||onlyReasoning)&&reasoning?{reasoningExcerpt:excerpt(reasoning),matchedReasoning:reasoningMatch}:{}),
-            ...(source.role === undefined ? {} : { role: source.role }),
-            ...(source.refs === undefined ? {} : { refs: source.refs }),
-            excerpt: excerpt(source.content),
-          });
-          if (results.length === limit) return results;
-        }
-      }
-      if (includeBots && !onlyReasoning) for (const path of paths) {
-        const match = /^bots\/([^/]+)\/记忆库\.md$/.exec(path);
-        if (!match) continue;
-        const targetBotId = decodeURIComponent(match[1]);
-        const content = await this._show(directory, rev, path);
-        if (matches(`${targetBotId}\n${content}`)) results.push({ kind: 'bot', botId: targetBotId,
-          title: `${targetBotId} · 记忆库`, ref: `bot:${targetBotId}`, rev, excerpt: excerpt(content) });
-        if (results.length === limit) return results;
-      }
-      return results;
-    };
-    return botId ? this._withBot(botId, read) : read(this.authorityDir);
+    return botId ? this._withBot(botId, read, { requireWorkspace: false }) : read(this.authorityDir);
   }
   status(botId) { return this._track(() => this._withBot(botId, async directory => {
     const headCommit = await this._head(directory), entryFile = botPath(botId);
@@ -618,39 +909,6 @@ export class SharedGitMem {
     await git(directory, ['clean', '-fd']);
     return { botId, head };
   })); }
-  async buildSystemPrefix({ botId, maxChars = 4000, rev: atRev } = {}) {
-    if (!Number.isSafeInteger(maxChars) || maxChars < 0) throw new Error('maxChars must be a nonnegative integer');
-    const entries = await this.entries({ botId, rev: atRev }), byId = new Map(entries.map(e => [e.id, e]));
-    const entryRefs = e => e.refs.filter(ref => /^L\d+:/.test(ref)).map(ref => ref.slice(ref.indexOf(':') + 1));
-    const referenced = new Set(entries.flatMap(entryRefs));
-    const roots = entries.filter(e => !referenced.has(e.id));
-    if (!roots.length) roots.push(...entries);
-    roots.sort((a, b) => levelNumber(b.level) - levelNumber(a.level) || a.id.localeCompare(b.id));
-    const selected = new Map();
-    const descendants = root => {
-      const found = new Map(), sources = new Set(), seen = new Set([root.id]);
-      const walk = e => { for (const ref of e.refs) {
-        if (ref.startsWith('src:')) sources.add(ref);
-        else { const id = ref.slice(ref.indexOf(':') + 1); if (!seen.has(id) && byId.has(id)) { seen.add(id); found.set(id, byId.get(id)); walk(byId.get(id)); } }
-      } }; walk(root); return { found, sources };
-    };
-    for (const root of roots) {
-      selected.set(root.id, root);
-      for (const child of descendants(root).found.values()) if (levelNumber(child.level) === levelNumber(root.level) - 1) selected.set(child.id, child);
-    }
-    const rev = entries[0]?.rev ?? atRev ?? await this._withBot(botId, directory => this._head(directory));
-    const own = await this.readBotEntry({ targetBotId: botId, rev });
-    let prefix = `共同记忆（冰山入口；按 ref 下钻原文与历史）\n\n位置 ${botId} 的关注入口：\n${chars(own.content).slice(0, Math.floor(maxChars / 4)).join('')}\n`;
-    const room = Math.max(0, Math.floor((maxChars - chars(prefix).length) / Math.max(1, selected.size)));
-    for (const entry of selected.values()) {
-      const { found, sources } = descendants(entry), counts = new Map();
-      for (const child of found.values()) counts.set(child.level, (counts.get(child.level) ?? 0) + 1);
-      const linked = [...counts].map(([level, n]) => `${n} 条 ${level}`).join(', ');
-      const header = `\n${entry.level} ${entry.title} (${entry.status})\n[下连 ${linked ? linked + ', ' : ''}${sources.size} 条原文 → ref: ${entry.level}:${entry.id}]\n直连：${entry.refs.join(', ')}\n`;
-      prefix += header + chars(entry.content).slice(0, Math.max(0, room - chars(header).length)).join('') + '\n';
-    }
-    return chars(prefix).slice(0, maxChars).join('');
-  }
   close() {
     if (this.closing) return this.closing;
     this.accepting = false;
@@ -663,8 +921,8 @@ export class SharedGitMem {
       for (const connection of this.connections.values()) clearInterval(connection.timer);
       this.connections.clear();
       const errors = [];
-      for (const db of [this.raw, this.authorityRaw, this.coordinator]) {
-        try { db?.close(); } catch (error) { errors.push(error); }
+      for (const db of new Set([this.raw, this.authorityRaw, this.coordinator].filter(Boolean))) {
+        try { db.close(); } catch (error) { errors.push(error); }
       }
       this.closed = true;
       if (errors.length) throw new AggregateError(errors, 'SharedGitMem handle cleanup failed');
@@ -672,25 +930,3 @@ export class SharedGitMem {
     return this.closing;
   }
 }
-
-const tool = (name, description, parameters, execute) => ({ name, description, parameters,
-  tags: [name === 'lmem_write' ? 'write' : 'read'], execute,
-  handler: async input => JSON.stringify(await execute(input)),
-});
-export function lmem_search(memory, { botId } = {}) {
-  return tool('lmem_search', '检索共同 L 条目、本设备已同步原文及各位置入口，返回 ref 与版本；handoff 会标为过渡参考。', { type: 'object', properties: {
-    query: { type: 'string' }, limit: { type: 'integer', minimum: 0 }, includeSources: { type: 'boolean', default: true }, includeBots: { type: 'boolean', default: true },includeReasoning:{type:'boolean',default:false},onlyReasoning:{type:'boolean',default:false},
-  } },
-    input => memory.search({ ...input, botId }));
-}
-export function lmem_read(memory, { botId } = {}) {
-  return tool('lmem_read', '按 ref 读取条目、原文或其他位置入口；guide 或 doc:记忆分层与升格说明书.md 读取分层说明；expand 可展开引用。', { type: 'object', properties: { ref: { type: 'string' }, rev: { type: 'string' }, expand: { type: 'boolean' }, depth: { type: 'integer' } }, required: ['ref'] },
-    input => memory.readRef({ ...input, botId }));
-}
-export function lmem_write(memory, { botId } = {}) {
-  return tool('lmem_write', '维护 L1..Ln 或本位置入口；baseRev 指明实际读取依据，operationId 支持幂等重试。', { type: 'object', properties: {
-    id: { type: 'string' }, title: { type: 'string' }, level: { type: 'string' }, content: { type: 'string' }, refs: { type: 'array', items: { type: 'string' } },
-    operationId: { type: 'string' }, baseRev: { type: 'string' }, target: { enum: ['entry', 'bot'] },
-  }, required: ['content'] }, input => input.target === 'bot' ? memory.writeBotEntry({ ...input, botId }) : memory.writeEntry({ ...input, botId }));
-}
-export function createGitMemTools(memory, options) { return [lmem_search(memory, options), lmem_read(memory, options), lmem_write(memory, options)]; }

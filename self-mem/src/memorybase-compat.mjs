@@ -46,9 +46,42 @@ export function foundationInput(batch, raw) {
   return { input, body, fingerprint: hash(body), eventId: 'evt_' + hash(foundationCanonical({ source: input.source, revision })) };
 }
 
-function sourceView(record) {
-  const row = record.original?.row;
-  if (record.original?.format !== 'foundation-event-row/1' || !row) return { ...record, id: record.sourceId, text: record.content };
+function compactCompatRawMeta(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const meta = {};
+  for (const key of ['id', 'rawLineSha256', 'rawLineBytes', 'sourcePath', 'oversizedTraceSummary', 'nativeArchive', 'nativeSpan']) {
+    if (raw[key] !== undefined) meta[key] = raw[key];
+  }
+  return Object.keys(meta).length ? meta : null;
+}
+
+export function sourceView(record) {
+  const orig = record?.original;
+  if (orig?.format === 'foundation-event-row/slim-1') {
+    const createdAt = orig.occurredAt ?? (record.createdAt ? Date.parse(record.createdAt) : null);
+    return {
+      id: orig.event_id ?? record.meta?.legacyEventId ?? record.sourceId,
+      text: record.content ?? '',
+      role: record.role ?? null,
+      authority: orig.authority ?? null,
+      reasoning: record.reasoning ?? null,
+      original: orig.rawMeta ?? null,
+      createdAt: Number.isFinite(createdAt) ? createdAt : null,
+      receivedAt: orig.recorded_at ?? null,
+      source: orig.source ?? {
+        system: record.sourceSystem ?? record.channel ?? null,
+        deviceId: record.deviceId ?? null,
+        streamId: record.sessionId ?? null,
+      },
+      revision: orig.revision ?? 1,
+      contentHash: orig.payload_hash ?? record.meta?.payloadHash ?? null,
+      conversationId: orig.source?.streamId ?? record.sessionId ?? null,
+      sourceSystem: orig.source?.system ?? record.sourceSystem ?? record.channel ?? null,
+      ref: 'src:' + record.sourceId,
+    };
+  }
+  const row = orig?.row;
+  if (orig?.format !== 'foundation-event-row/1' || !row) return { ...record, id: record.sourceId, text: record.content };
   const input = typeof row.body === 'string' ? JSON.parse(row.body) : row.body;
   if (hash(foundationCanonical(input.payload)) !== row.payload_hash) throw fail('SOURCE_READBACK_MISMATCH', 'Stored original checksum differs', 500);
   return { id: row.event_id, text: input.payload.text, role: input.payload.role, authority: input.payload.authority ?? null,
@@ -58,7 +91,7 @@ function sourceView(record) {
 }
 
 /** Legacy HTTP identity/receipt adapter over the Persona's one SharedGitMem authority. */
-export function createMemoryBaseCompat({ mem, instance = 'tina-main', ownerId = 'local-owner', onRefresh, clock = Date.now } = {}) {
+export function createMemoryBaseCompat({ mem, instance = 'tina-main', ownerId = 'local-owner', onRefresh, clock = Date.now, slimOriginal = true } = {}) {
   if (!mem?.shared || typeof mem.shared.appendSources !== 'function') throw fail('MEMORY_CAPABILITY_UNAVAILABLE', 'Atomic source-batch service is required');
   let tail = Promise.resolve(), stopping = false;
   const serialize = work => { const next = tail.catch(() => {}).then(work); tail = next; return next; };
@@ -74,24 +107,53 @@ export function createMemoryBaseCompat({ mem, instance = 'tina-main', ownerId = 
       if (duplicate && duplicate.meta.fingerprint !== row.fingerprint) throw fail('EVENT_CONFLICT', 'Source identity and revision already bind different content', 409);
       let existing;
       try { existing = await mem.shared.readSource(sourceId); } catch (error) { if (error.code !== 'SOURCE_NOT_FOUND') throw error; }
+      const payloadHash = hash(foundationCanonical(row.input.payload));
       if (existing) {
-        const old = existing.original?.row;
-        if (existing.original?.format !== 'foundation-event-row/1' || old?.fingerprint !== row.fingerprint
-          || foundationCanonical(JSON.parse(old.body)) !== row.body) throw fail('EVENT_CONFLICT', 'Source identity and revision already bind different content', 409);
+        const fmt = existing.original?.format;
+        if (fmt === 'foundation-event-row/1') {
+          const old = existing.original?.row;
+          if (old?.fingerprint !== row.fingerprint || foundationCanonical(JSON.parse(old.body)) !== row.body)
+            throw fail('EVENT_CONFLICT', 'Source identity and revision already bind different content', 409);
+        } else if (fmt === 'foundation-event-row/slim-1') {
+          if (existing.original?.fingerprint !== row.fingerprint || existing.original?.payload_hash !== payloadHash)
+            throw fail('EVENT_CONFLICT', 'Source identity and revision already bind different content', 409);
+        } else {
+          throw fail('EVENT_CONFLICT', 'Source identity and revision already bind different content', 409);
+        }
         continue;
       }
       if (duplicate) continue;
       const receivedAt = clock();
-      const rawRow = { seq: null, owner_id: ownerId, event_id: row.eventId, scope: row.input.scope, body: row.body,
-        payload_hash: hash(foundationCanonical(row.input.payload)), fingerprint: row.fingerprint, recorded_at: receivedAt };
+      const rawMeta = compactCompatRawMeta(row.input.payload.original);
+      const original = slimOriginal
+        ? {
+            format: 'foundation-event-row/slim-1',
+            event_id: row.eventId,
+            scope: row.input.scope,
+            payload_hash: payloadHash,
+            fingerprint: row.fingerprint,
+            recorded_at: receivedAt,
+            source: row.input.source,
+            revision: row.input.revision,
+            authority: row.input.payload.authority ?? null,
+            ...(row.input.occurredAt !== undefined ? { occurredAt: row.input.occurredAt } : {}),
+            ...(rawMeta ? { rawMeta } : {}),
+          }
+        : {
+            format: 'foundation-event-row/1',
+            row: {
+              seq: null, owner_id: ownerId, event_id: row.eventId, scope: row.input.scope, body: row.body,
+              payload_hash: payloadHash, fingerprint: row.fingerprint, recorded_at: receivedAt,
+            },
+          };
       prepared.set(sourceId, { sourceId, kind: 'conversation', sourceSystem: row.input.source.system,
         deviceId: row.input.source.deviceId, agentId: instance, channel: row.input.source.system,
         sessionId: row.input.source.streamId, role: row.input.payload.role, content: row.input.payload.text,
         ...(row.input.payload.reasoning ? { reasoning: row.input.payload.reasoning } : {}),
         createdAt: new Date(row.input.occurredAt ?? receivedAt).toISOString(),
-        original: { format: 'foundation-event-row/1', row: rawRow },
-        meta: { legacyScope: rawRow.scope, legacyOwner: ownerId, legacyEventId: row.eventId, legacySequence: null,
-          payloadHash: rawRow.payload_hash, fingerprint: row.fingerprint, importedAsHistorical: false, previouslyReadByCurrentSession: false } });
+        original,
+        meta: { legacyScope: row.input.scope, legacyOwner: ownerId, legacyEventId: row.eventId, legacySequence: null,
+          payloadHash, fingerprint: row.fingerprint, importedAsHistorical: false, previouslyReadByCurrentSession: false } });
     }
     const committed = await mem.shared.appendSources([...prepared.values()], { sync: false });
     await mem.ensureReady();
@@ -100,7 +162,7 @@ export function createMemoryBaseCompat({ mem, instance = 'tina-main', ownerId = 
       message: `已保存 ${committed.added} 条新原文；自主整理由当前 Persona 决定。`, backend: 'self-mem', semanticJobsQueued: false };
   }
   const readSource = async id => sourceView(await mem.readRef(id.startsWith('evt_')
-    ? 'src:' + foundationSourceId(id, instance, ownerId) : id, { includeNeighbors: 0 }));
+    ? 'src:' + foundationSourceId(id, instance, ownerId) : id, { includeNeighbors: 0, includeOriginal: true }));
   const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
   async function body(req) {
     const chunks = []; let bytes = 0;
@@ -183,18 +245,15 @@ export function createMemoryBaseCompat({ mem, instance = 'tina-main', ownerId = 
       }
       if (req.method === 'POST' && url.pathname === '/v1/note') {
         const payload = await body(req);
-        return json(res, 200, await serialize(() => mem.writeNote(payload)));
+        return json(res, 200, await serialize(() => mem.addNote(payload)));
       }
       if (req.method === 'POST' && url.pathname === '/v1/sources/ingest') {
         const payload = await body(req);
-        if (Array.isArray(payload.sources)) {
-          return json(res, 200, await serialize(() => mem.ingestBatch(payload.sources, { sync: payload.sync !== false })));
+        const batch = Array.isArray(payload.sources) ? payload.sources : Array.isArray(payload.items) ? payload.items : null;
+        if (batch) {
+          return json(res, 200, await serialize(() => mem.ingestSources(batch)));
         }
-        return json(res, 200, await serialize(() => mem.ingestSource(payload, { sync: payload.sync !== false })));
-      }
-      if (req.method === 'POST' && url.pathname === '/v1/sync') {
-        const payload = await body(req);
-        return json(res, 200, await serialize(() => mem.sync({ pull: payload.pull !== false, push: payload.push !== false })));
+        return json(res, 200, await serialize(() => mem.ingestSource(payload)));
       }
       if (req.method === 'POST' && ['/api/import', '/api/turn'].includes(url.pathname)) return json(res, 201, await serialize(() => body(req).then(importConversation)));
       if (req.method === 'GET' && url.pathname.startsWith('/api/sources/')) return json(res, 200, { source: await readSource(decodeURIComponent(url.pathname.slice('/api/sources/'.length))) });
@@ -215,7 +274,7 @@ export function createMemoryBaseCompat({ mem, instance = 'tina-main', ownerId = 
         ...await mem.stats(), self: await mem.readSelfRaw(), matters: [], jobs: [], decisions: [], sourceGroups: [],
         settings: { autoProcess: false, modelConfigured: false }, backend: 'self-mem', legacyReview: false });
       if (url.pathname === '/' && req.method === 'GET') return json(res, 200, { service: 'Self-Mem memory ingress',
-        backend: 'one Persona authority', tools: ['mem_search', 'mem_read', 'mem_note', 'mem_ledger', 'self_memory_read', 'self_memory_patch'],
+        backend: 'one Persona authority', tools: ['mem_search', 'mem_read', 'mem_note', 'mem_ledger', 'self_memory_patch'],
         notice: '原文采集与读取接口已迁入 Self-Mem。旧语义作业和审阅界面未运行；人格和画布由融合宿主的 System 工作台管理。' });
       if (url.pathname.startsWith('/api/')) throw fail('MEMORY_CAPABILITY_UNAVAILABLE', 'This legacy semantic/review operation is not mounted; no change was made', 409);
       json(res, 404, { code: 'NOT_FOUND' });

@@ -1,5 +1,5 @@
 import { TinaSelfMem } from './core.mjs';
-import { createSelfMemToolkit } from './tools.mjs';
+import { createSelfMemToolkit, createSelfMemToolkitV2 } from './tools.mjs';
 
 export function createCorticoSelfMemFacet({
   mem,
@@ -11,8 +11,9 @@ export function createCorticoSelfMemFacet({
   maxSelfChars = 16000,
   pulseLimit = 6,
   captureReasoning = true,
-  legacyRecall = null,
-  getSourceContext,
+  sharedSourcesDb,
+  ledgerMode,
+  toolSurface = 'v1',
 } = {}) {
   const ownsMem = !mem;
   const store = mem || new TinaSelfMem({
@@ -23,10 +24,14 @@ export function createCorticoSelfMemFacet({
     defaultBotId: agentId,
     maxSelfChars,
     pulseLimit,
-    legacyRecall,
+    sharedSourcesDb,
+    ...(ledgerMode !== undefined ? { ledgerMode } : {}),
   });
 
-  const toolkit = createSelfMemToolkit(store, { agentId, getSourceContext });
+  const useV2 = toolSurface === 'v2';
+  const toolkit = useV2
+    ? createSelfMemToolkitV2(store, { agentId })
+    : createSelfMemToolkit(store, { agentId });
   const corticoTools = toolkit.declarations.map((decl) => ({
     ...decl,
     execute: decl.handler,
@@ -39,6 +44,7 @@ export function createCorticoSelfMemFacet({
   return {
     mem: store,
     toolkit,
+    toolSurface: useV2 ? 'v2' : 'v1',
     tools: corticoTools,
 
     async buildSystemPrompt({ seed = '', sessionId = 'main', forceRefresh = false } = {}) {

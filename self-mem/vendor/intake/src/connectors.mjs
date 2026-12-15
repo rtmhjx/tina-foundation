@@ -3,8 +3,7 @@ import { resolve, win32 } from 'node:path';
 import { createHash } from 'node:crypto';
 
 const FORMATS = ['messages', 'codex', 'dsh'];
-// Directories that must never be scanned. Set TINA_PROTECTED_DIRS to a comma-separated list.
-const PROTECTED = (process.env.TINA_PROTECTED_DIRS ?? '').split(',').map(v => v.trim().toLowerCase()).filter(Boolean);
+const PROTECTED = ['f:\\ai\\对话备份', 'f:\\ai\\对话记录'];
 const digest = value => createHash('sha256').update(value).digest('hex');
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 
@@ -152,7 +151,9 @@ export function createJsonlConnector({ base, cursorStore, id, path: inputPath, s
         let messages = await (normalize ? normalize(record, context) : normalizeRecord(record, context));
         messages = messages == null ? [] : Array.isArray(messages) ? messages : [messages];
         messages = messages.map((message, index) => {
-          const value = { ...message, originalRecord: record };
+          const preserveOriginal = message.rawLineSha256 !== undefined
+            || Object.prototype.hasOwnProperty.call(message, 'originalRecord');
+          const value = preserveOriginal ? { ...message } : { ...message, originalRecord: record };
           if (value.id == null) value.id = `line:${scanLine + 1}:${index}`;
           value.id = String(value.id);
           if (value.role === 'user') delete value.reasoning;

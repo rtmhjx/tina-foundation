@@ -3,7 +3,7 @@
   "package": "@tina/self-mem",
   "version": "0.4.6-fusion.next.1",
   "archive": "tina-self-mem-0.4.6-fusion.next.1.tgz",
-  "archiveSha256": "5d771e671986e550b5edd40d82c2dadd7e2bb64fff459c7c12097af981e3ed3c",
+  "archiveSha256": "13ca6abe5675c881f4c63319bd6724947cb2911fbff7520d117d95609c8ab4b5",
   "contract": {
     "kind": "bot",
     "api": 7
